@@ -16,6 +16,9 @@
  */
 package org.apache.coyote.http2;
 
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -69,6 +72,45 @@ public class TestHttp2Timeouts extends Http2TestBase {
 
         parser.readFrame(false);
         Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+    }
+
+
+    /*
+     * The stream window is large enough for the response but the client never
+     * sends a WINDOW_UPDATE for the connection so the connection window is
+     * exhausted part way through the response. The thread writing the response
+     * must not wait indefinitely for the connection window. Once the write
+     * timeout expires the connection must be closed.
+     */
+    @Test
+    public void testClientWithEmptyConnectionWindowLargeResponse() throws Exception {
+        // Stream window larger than the response so only the connection window
+        // can block the write
+        sendSettings(0, false, new SettingValue(Setting.INITIAL_WINDOW_SIZE.getId(), 1024 * 1024));
+        sendLargeGetRequest(3);
+
+        long start = System.nanoTime();
+        IOException closed = null;
+        try {
+            while (true) {
+                parser.readFrame(true);
+            }
+        } catch (IOException ioe) {
+            closed = ioe;
+        }
+        long durationMillis = (System.nanoTime() - start) / 1000000;
+
+        // The client socket read times out after 30s if the server never
+        // closes the connection
+        Assert.assertFalse("The connection was not closed after the write timeout",
+                closed instanceof SocketTimeoutException);
+        Assert.assertTrue("Connection closed after [" + durationMillis + "] ms",
+                durationMillis < 20000);
+        // At least part of the response must have been written before the
+        // connection window was exhausted
+        Assert.assertTrue(output.getTrace(), output.getTrace().contains("3-HeadersStart"));
+        Assert.assertTrue(output.getTrace(), output.getTrace().contains("3-Body-"));
+        Assert.assertFalse(output.getTrace(), output.getTrace().contains("3-EndOfStream"));
     }
 
 
