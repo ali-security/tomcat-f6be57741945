@@ -89,6 +89,50 @@ public class TestAbstractProtocol {
 
 
     /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}): the leftover
+     * input must be copied out of the HTTP/1.1 processor before that processor
+     * is released into the shared pool.
+     */
+    @Test
+    public void testLeftoverInputNotMixedUpOnDirectHttp2Upgrade() throws Exception {
+        doTestLeftoverInputNotMixedUp(false);
+    }
+
+
+    /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}) when no h2c
+     * upgrade protocol is configured: the connection is closed and the
+     * HTTP/1.1 processor must be cleaned up rather than left associated with
+     * the closed connection (CVE-2020-13934).
+     */
+    @Test
+    public void testHttp11ProcessorReleasedWhenDirectHttp2NotAvailable() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        protocol.setDirectHttp2Available(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterHttp11Processor http11Processor = new TesterHttp11Processor(false);
+        protocol.setHttp11Processor(http11Processor);
+
+        SocketState state = handler.process(wrapper, SocketEvent.OPEN_READ);
+
+        Assert.assertEquals(SocketState.CLOSED, state);
+        Assert.assertTrue("The closed connection should no longer be associated" +
+                " with a processor", handler.getOpenSockets().isEmpty());
+
+        // The HTTP/1.1 processor must have been returned to the shared pool of
+        // recycled processors so it is used to serve the next connection.
+        TesterSocketWrapper otherWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        handler.process(otherWrapper, SocketEvent.OPEN_READ);
+        Assert.assertSame("The HTTP/1.1 processor was not released after the" +
+                " direct HTTP/2 connection was closed (CVE-2020-13934)",
+                otherWrapper, http11Processor.getLastWrapper());
+    }
+
+
+    /**
      * HTTP upgrade token present ({@code upgradeToken != null}, e.g. an
      * {@code Upgrade: h2c} request or a Servlet API upgrade): the leftover input
      * must be copied out of the HTTP/1.1 processor before that processor is
@@ -383,6 +427,7 @@ public class TestAbstractProtocol {
         private final boolean useUpgradeToken;
         private final NioEndpoint testerEndpoint;
         private Processor http11Processor;
+        private boolean directHttp2Available = true;
         private AbstractProtocol.ConnectionHandler<NioChannel> handler;
         private SocketWrapperBase<NioChannel> otherWrapper;
         private boolean concurrentConnectionServed = false;
@@ -403,6 +448,10 @@ public class TestAbstractProtocol {
 
         void setHttp11Processor(Processor http11Processor) {
             this.http11Processor = http11Processor;
+        }
+
+        void setDirectHttp2Available(boolean directHttp2Available) {
+            this.directHttp2Available = directHttp2Available;
         }
 
         void setConcurrentConnection(AbstractProtocol.ConnectionHandler<NioChannel> handler,
@@ -426,7 +475,7 @@ public class TestAbstractProtocol {
 
         @Override
         protected UpgradeProtocol getUpgradeProtocol(String name) {
-            if (useUpgradeToken || !"h2c".equals(name)) {
+            if (useUpgradeToken || !directHttp2Available || !"h2c".equals(name)) {
                 return null;
             }
             return new TesterUpgradeProtocol();
