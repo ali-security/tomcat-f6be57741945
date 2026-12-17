@@ -19,6 +19,9 @@ package org.apache.coyote.http11;
 
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
 
 import javax.servlet.ServletException;
@@ -35,6 +38,13 @@ import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.coyote.Request;
+import org.apache.tomcat.util.http.parser.HttpParser;
+import org.apache.tomcat.util.net.ApplicationBufferHandler;
+import org.apache.tomcat.util.net.SSLSupport;
+import org.apache.tomcat.util.net.SendfileDataBase;
+import org.apache.tomcat.util.net.SendfileState;
+import org.apache.tomcat.util.net.SocketWrapperBase;
 
 public class TestHttp11InputBuffer extends TomcatBaseTest {
 
@@ -713,6 +723,242 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
                 return false;
             }
             return true;
+        }
+    }
+
+
+    /*
+     * CVE-2024-21733. An I/O error (e.g. the client closing the connection or
+     * a read timeout) while reading the request body must leave the input
+     * buffer in a consistent "ready for read" state. Previously the limit was
+     * left at the capacity of the buffer so a subsequent read returned stale
+     * data that remained in the (recycled) buffer from a previous request,
+     * potentially from a different user.
+     */
+    @Test
+    public void testReadErrorDoesNotExposeStaleData() throws Exception {
+        doTestReadErrorDoesNotExposeStaleData(0, false);
+    }
+
+
+    @Test
+    public void testReadErrorAfterDataDoesNotExposeStaleData() throws Exception {
+        doTestReadErrorDoesNotExposeStaleData(16, false);
+    }
+
+
+    /*
+     * https://bz.apache.org/bugzilla/show_bug.cgi?id=65677
+     * Some error conditions (observed with NIO2) reset the position of the
+     * buffer to zero which also invalidates the mark.
+     */
+    @Test
+    public void testReadErrorWithPositionResetDoesNotExposeStaleData() throws Exception {
+        doTestReadErrorDoesNotExposeStaleData(16, true);
+    }
+
+
+    private void doTestReadErrorDoesNotExposeStaleData(int unreadBytes, boolean resetPosition)
+            throws Exception {
+
+        Http11InputBuffer inputBuffer =
+                new Http11InputBuffer(new Request(), 8192, true, new HttpParser(null, null));
+
+        // Simulate a buffer that has been used to process a previous request
+        // from another user and has then been recycled for this connection.
+        // Recycling resets position and limit but does not clear the content.
+        String secret = "POST /private HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Authorization: Basic c2VjcmV0OnBhc3N3b3Jk\r\n" +
+                "Content-Length: 22\r\n" +
+                "\r\n" +
+                "credit-card=1234567890";
+        byte[] secretBytes = secret.getBytes(StandardCharsets.ISO_8859_1);
+        ByteBuffer byteBuffer = ByteBuffer.allocate(1024);
+        while (byteBuffer.remaining() >= secretBytes.length) {
+            byteBuffer.put(secretBytes);
+        }
+        // The current request has (optionally) some body bytes that have not
+        // yet been read by the application
+        byteBuffer.position(0);
+        for (int i = 0; i < unreadBytes; i++) {
+            byteBuffer.put((byte) 'x');
+        }
+        byteBuffer.limit(unreadBytes).position(0);
+        inputBuffer.setByteBuffer(byteBuffer);
+
+        Field wrapperField = Http11InputBuffer.class.getDeclaredField("wrapper");
+        wrapperField.setAccessible(true);
+        wrapperField.set(inputBuffer, new ReadErrorSocketWrapper(resetPosition));
+
+        TesterApplicationBufferHandler handler = new TesterApplicationBufferHandler();
+
+        // Application reads the body data that has been received
+        if (unreadBytes > 0) {
+            int read = inputBuffer.doRead(handler);
+            Assert.assertEquals(unreadBytes, read);
+        }
+
+        // Client aborts the request - the read triggers an I/O error
+        try {
+            inputBuffer.doRead(handler);
+            Assert.fail("No IOException");
+        } catch (IOException expected) {
+            // Expected
+        }
+
+        // The buffer must not report any (stale) data as available
+        Assert.assertFalse("Stale data exposed: position [" + byteBuffer.position() +
+                "], limit [" + byteBuffer.limit() + "]",
+                inputBuffer.getByteBuffer().hasRemaining());
+        Assert.assertNull(inputBuffer.getLeftover());
+
+        // The application (or the container when swallowing the request body)
+        // tries to read again. This must not return data from the previous
+        // request.
+        try {
+            int read = inputBuffer.doRead(handler);
+            ByteBuffer exposed = handler.getByteBuffer();
+            Assert.fail("Read [" + read + "] bytes of stale data [" +
+                    new String(exposed.array(), exposed.position(), exposed.remaining(),
+                            StandardCharsets.ISO_8859_1) + "]");
+        } catch (IOException expected) {
+            // Expected
+        }
+    }
+
+
+    private static final class TesterApplicationBufferHandler implements ApplicationBufferHandler {
+
+        private ByteBuffer byteBuffer;
+
+        @Override
+        public void setByteBuffer(ByteBuffer buffer) {
+            byteBuffer = buffer;
+        }
+
+        @Override
+        public ByteBuffer getByteBuffer() {
+            return byteBuffer;
+        }
+
+        @Override
+        public void expand(int size) {
+            // NO-OP
+        }
+    }
+
+
+    /*
+     * Socket wrapper that fails every read as if the client had closed the
+     * connection.
+     */
+    private static final class ReadErrorSocketWrapper extends SocketWrapperBase<Object> {
+
+        private final boolean resetPosition;
+
+        ReadErrorSocketWrapper(boolean resetPosition) {
+            super(new Object(), null);
+            this.resetPosition = resetPosition;
+        }
+
+        @Override
+        protected void populateRemoteHost() {
+            // NO-OP
+        }
+
+        @Override
+        protected void populateRemoteAddr() {
+            // NO-OP
+        }
+
+        @Override
+        protected void populateRemotePort() {
+            // NO-OP
+        }
+
+        @Override
+        protected void populateLocalName() {
+            // NO-OP
+        }
+
+        @Override
+        protected void populateLocalAddr() {
+            // NO-OP
+        }
+
+        @Override
+        protected void populateLocalPort() {
+            // NO-OP
+        }
+
+        @Override
+        public int read(boolean block, byte[] b, int off, int len) throws IOException {
+            throw new IOException("Connection reset by peer");
+        }
+
+        @Override
+        public int read(boolean block, ByteBuffer to) throws IOException {
+            if (resetPosition) {
+                to.position(0);
+            }
+            throw new IOException("Connection reset by peer");
+        }
+
+        @Override
+        public boolean isReadyForRead() throws IOException {
+            return false;
+        }
+
+        @Override
+        public void setAppReadBufHandler(ApplicationBufferHandler handler) {
+            // NO-OP
+        }
+
+        @Override
+        public void close() throws IOException {
+            // NO-OP
+        }
+
+        @Override
+        public boolean isClosed() {
+            return false;
+        }
+
+        @Override
+        protected void doWrite(boolean block, ByteBuffer from) throws IOException {
+            // Discard
+            from.position(from.limit());
+        }
+
+        @Override
+        public void registerReadInterest() {
+            // NO-OP
+        }
+
+        @Override
+        public void registerWriteInterest() {
+            // NO-OP
+        }
+
+        @Override
+        public SendfileDataBase createSendfileData(String filename, long pos, long length) {
+            return null;
+        }
+
+        @Override
+        public SendfileState processSendfile(SendfileDataBase sendfileData) {
+            return SendfileState.DONE;
+        }
+
+        @Override
+        public void doClientAuth(SSLSupport sslSupport) throws IOException {
+            // NO-OP
+        }
+
+        @Override
+        public SSLSupport getSslSupport(String clientCertProvider) {
+            return null;
         }
     }
 }
