@@ -2333,8 +2333,14 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
         }
 
 
+        /*
+         * close() and the populate*() methods synchronize on this wrapper, the
+         * same monitor SocketProcessorBase.run() and the HTTP/2 socket reads
+         * and writes hold, so the native socket is never closed while another
+         * thread is using it.
+         */
         @Override
-        public void close() {
+        public synchronized void close() {
             getEndpoint().getHandler().release(this);
             synchronized (closedLock) {
                 // APR typically crashes if the same socket is closed twice so
@@ -2551,7 +2557,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
 
         @Override
-        protected void populateRemoteAddr() {
+        protected synchronized void populateRemoteAddr() {
             if (closed) {
                 return;
             }
@@ -2566,7 +2572,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
 
         @Override
-        protected void populateRemoteHost() {
+        protected synchronized void populateRemoteHost() {
             if (closed) {
                 return;
             }
@@ -2584,7 +2590,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
 
         @Override
-        protected void populateRemotePort() {
+        protected synchronized void populateRemotePort() {
             if (closed) {
                 return;
             }
@@ -2600,7 +2606,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
 
         @Override
-        protected void populateLocalName() {
+        protected synchronized void populateLocalName() {
             if (closed) {
                 return;
             }
@@ -2615,7 +2621,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
 
         @Override
-        protected void populateLocalAddr() {
+        protected synchronized void populateLocalAddr() {
             if (closed) {
                 return;
             }
@@ -2630,7 +2636,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
 
         @Override
-        protected void populateLocalPort() {
+        protected synchronized void populateLocalPort() {
             if (closed) {
                 return;
             }
