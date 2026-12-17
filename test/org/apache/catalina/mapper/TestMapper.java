@@ -305,6 +305,73 @@ public class TestMapper extends LoggingBaseTest {
         Assert.assertTrue(mappingData.redirectPath.isNull());
     }
 
+    /**
+     * A fully qualified (absolute) host name has a trailing '.'. It has to map
+     * to the same Host as the name without it, as the strict SNI check also
+     * strips the trailing '.', rather than falling back to the default Host.
+     */
+    @Test
+    public void testMapAbsoluteHostName() throws Exception {
+        MappingData mappingData = new MappingData();
+        MessageBytes uri = MessageBytes.newInstance();
+        uri.setString("/foo/bar/blah/bobou/foo");
+        uri.toChars();
+        uri.getCharChunk().setLimit(-1);
+
+        MessageBytes host = MessageBytes.newInstance();
+        host.setString("iowejoiejfoiew.");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah7", mappingData.host.getName());
+        Assert.assertEquals("context2", mappingData.context.getName());
+        Assert.assertEquals("wrapper5", mappingData.wrapper.getName());
+        // The host name itself is not changed by the mapping
+        Assert.assertEquals("iowejoiejfoiew.", host.toString());
+        Assert.assertEquals("iowejoiejfoiew.", host.getCharChunk().toString());
+
+        // Case insensitive, as for a relative host name
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("IOWEJOIEJFOIEW.");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah7", mappingData.host.getName());
+
+        // Wildcard host
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("foo.net.");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah16", mappingData.host.getName());
+        Assert.assertEquals("foo.net.", host.getCharChunk().toString());
+
+        // Alias
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("iowejoiejfoiew_alias.");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah7", mappingData.host.getName());
+
+        // Only one trailing '.' is removed
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("iowejoiejfoiew..");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah3", mappingData.host.getName());
+
+        // Unknown absolute host names still use the default Host
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("unknown.");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah3", mappingData.host.getName());
+
+        // An empty host name uses the default Host
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah3", mappingData.host.getName());
+    }
+
     @Test
     public void testAddRemoveContextVersion() throws Exception {
         final String hostName = "iowejoiejfoiew";
